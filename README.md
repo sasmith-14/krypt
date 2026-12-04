@@ -1,151 +1,86 @@
 # Krypt
 
-> A secure real-time messaging web application built with Node.js, Express, and MongoDB.
+**Real-time messaging backend: REST for accounts and history, Socket.io for live delivery, MongoDB for storage.**
 
----
+Node.js · Express · Socket.io · MongoDB (Mongoose) · JWT · bcrypt
 
-## About
+## Architecture
 
-Krypt is a full-stack messaging app built to apply backend development and cybersecurity concepts in a real project. Rather than following a typical tutorial, I focused on implementing genuine security features from scratch — rate limiting, input sanitisation, JWT authentication, and password hashing — while learning Node.js alongside building it.
-
-I was also going through TryHackMe's Cybersecurity 101 course during development, which gave me the context to understand *why* each security measure matters, not just how to add it.
-
----
-
-## Tech Stack
-
-| Layer | Technology |
-|-------|-----------|
-| Runtime | Node.js |
-| Framework | Express.js |
-| Database | MongoDB + Mongoose |
-| Real-time | Socket.io |
-| Authentication | JWT + bcrypt |
-| Security | express-rate-limit, express-mongo-sanitize, xss-clean, CORS |
-
----
-
-## Features
-
-- User registration and login with hashed passwords
-- JWT based authentication with protected routes
-- Real-time messaging using WebSockets via Socket.io
-- Rate limiting on auth routes to prevent brute force attacks
-- NoSQL injection protection on all incoming requests
-- XSS sanitisation on all request body fields
-- CORS configured for frontend origin
-
----
-
-## Security Decisions
-
-| Threat | Implementation |
-|--------|---------------|
-| Brute force on login | Rate limiting — 10 requests per 15 minutes per IP |
-| Plain text password storage | bcrypt hashing with 10 salt rounds |
-| NoSQL injection | express-mongo-sanitize strips `$` operators from req.body |
-| XSS via chat input | xss-clean sanitises all incoming request fields |
-| Unauthorised route access | JWT middleware on all message routes |
-
----
-
-## Project Structure
-
-```
-krypt/
-├── src/
-│   ├── db/
-│   │   └── db.js
-│   ├── middleware/
-│   │   ├── auth.middleware.js
-│   │   └── rateLimiter.js
-│   ├── models/
-│   │   ├── user.model.js
-│   │   └── message.model.js
-│   ├── routes/
-│   │   ├── auth.js
-│   │   └── message.routes.js
-│   └── app.js
-├── server.js
-├── .env.example
-└── package.json
+```mermaid
+flowchart LR
+    C[Client] -- "REST + Bearer JWT" --> MW
+    subgraph Express
+      MW[CORS → JSON → mongo-sanitize → xss-clean] --> RL[Rate limiter<br/>/api/auth only]
+      RL --> A[Auth routes]
+      MW --> J[JWT middleware] --> M[Message routes]
+    end
+    A & M --> DB[(MongoDB)]
+    C -- "joinRoom / sendMessage" --> S[Socket.io server] -- receiveMessage --> C
 ```
 
----
+- **REST** handles registration, login, the user list and conversation history.
+- **Socket.io** fans messages out to everyone in a conversation room. Messages are persisted through `POST /api/messages/send`.
+- **Every request** goes through the same middleware chain before any route runs: CORS allow-list → body parsing → operator stripping → XSS sanitizing.
 
-## Getting Started
+## Threat model
 
-### Prerequisites
+| Threat | Mitigation | Where |
+|---|---|---|
+| Credential brute force | 10 requests / 15 min per IP on `/api/auth/*` | `src/middleware/rateLimiter.js` |
+| Stolen database → plaintext passwords | bcrypt, cost factor 10 | `src/routes/auth.js` |
+| NoSQL operator injection (`{"$gt": ""}`) | `express-mongo-sanitize` strips `$` and `.` keys | `src/app.js` |
+| Stored XSS via message bodies | `xss-clean` sanitizes request input | `src/app.js` |
+| Reading other users' conversations | JWT required. Queries are scoped to the token's user id | `src/routes/messages.routes.js` |
+| Browser requests from other origins | CORS allow-list (client origin only) | `src/app.js`, `server.js` |
+| Error detail leakage | Generic 500 messages. No stack traces in responses | all routes |
 
-- Node.js v18+
-- MongoDB Atlas account
+## API
 
-### Installation
+| Method | Endpoint | Auth | Body / params | Returns |
+|---|---|---|---|---|
+| `POST` | `/api/auth/register` | none | `username`, `email`, `password` (6+ chars) | `201` |
+| `POST` | `/api/auth/login` | none | `email`, `password` | `token` (7-day JWT), `userId`, `username` |
+| `GET` | `/api/auth/users` | JWT | none | all users except the caller (`_id`, `username`) |
+| `POST` | `/api/messages/send` | JWT | `receiver`, `message` | the stored message |
+| `GET` | `/api/messages/:userId` | JWT | other user's id | conversation, both directions |
 
-```bash
-git clone https://github.com/sasmith-14/krypt
+Authenticated requests send `Authorization: Bearer <token>`.
+
+**Socket events:** `joinRoom(roomId)` subscribes to a room. `sendMessage({ roomId, ... })` broadcasts `receiveMessage` to that room.
+
+## Quickstart
+
+Requires Node.js 18+ and a MongoDB connection string (local or Atlas).
+
+```sh
+git clone https://github.com/sasmith-14/krypt.git
 cd krypt
 npm install
+cp .env.example .env    # set MONGO_URI and JWT_SECRET
+npm run dev             # http://localhost:3000
 ```
 
-Copy the example environment file and fill in your values:
-
-```bash
-cp .env.example .env
+```sh
+curl -s localhost:3000/api/auth/register -H 'content-type: application/json' \
+  -d '{"username":"ada","email":"ada@example.com","password":"correct-horse"}'
+curl -s localhost:3000/api/auth/login -H 'content-type: application/json' \
+  -d '{"email":"ada@example.com","password":"correct-horse"}'
 ```
 
-```env
-MONGO_URI=your_mongodb_connection_string
-JWT_SECRET=a_long_random_string
-```
+The React client in `client/` is a work in progress.
 
-Start the development server:
-
-```bash
-npm run dev
-```
-
-Server runs on `http://localhost:3000`
-
-The React client in `client/` is a work in progress and does not build yet.
-
----
-
-## API Reference
-
-### Auth
-
-| Method | Endpoint | Description |
-|--------|----------|-------------|
-| POST | `/api/auth/register` | Register a new user |
-| POST | `/api/auth/login` | Login and receive JWT token |
-
-### Messages
-
-| Method | Endpoint | Description | Auth required |
-|--------|----------|-------------|---------------|
-| POST | `/api/messages/send` | Send a message | Yes |
-| GET | `/api/messages/:userId` | Fetch conversation with a user | Yes |
-
-All protected routes require the following header:
+## Layout
 
 ```
-Authorization: Bearer <token>
+server.js                  HTTP server + Socket.io
+src/app.js                 Express app and middleware chain
+src/routes/                auth.js, messages.routes.js
+src/middleware/            JWT verification, rate limiter
+src/models/                User, Message (Mongoose)
+src/db/db.js               MongoDB connection
+client/                    React client (WIP)
 ```
-
----
-
-## Status
-
-- [x] Backend complete
-- [ ] Frontend in progress
-
----
 
 ## License
 
-[MIT](LICENSE) © 2026 Sasmith A Suvarna
-
----
-
-> Built while learning — every security feature was understood before it was implemented.
+[MIT](LICENSE)
